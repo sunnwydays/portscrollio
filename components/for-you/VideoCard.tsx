@@ -165,9 +165,11 @@ interface VideoCardProps {
   isFirst?: boolean;
   desktopStackOpen?: boolean;
   onDesktopToggleStack?: () => void;
+  /** Called on every YouTube infoDelivery tick while this card is active, for impression telemetry. */
+  onPlayback?: (currentTime: number, duration: number | null) => void;
 }
 
-export function VideoCard({ project, muted, onToggleMute, isNext = false, isFirst = false, desktopStackOpen = false, onDesktopToggleStack }: VideoCardProps) {
+export function VideoCard({ project, muted, onToggleMute, isNext = false, isFirst = false, desktopStackOpen = false, onDesktopToggleStack, onPlayback }: VideoCardProps) {
   const [techOpen, setTechOpen] = useState(false);
   const [isInView, setIsInView] = useState(false);
   const [loadedKey, setLoadedKey] = useState<string | null>(null);
@@ -248,10 +250,16 @@ export function VideoCard({ project, muted, onToggleMute, isNext = false, isFirs
     );
     const handleMessage = (e: MessageEvent) => {
       if (e.origin !== "https://www.youtube.com") return;
+      // Bug fix: without this check, this listener also picks up infoDelivery ticks
+      // from any other mounted card's iframe (e.g. the pre-mounted "next" card), so
+      // currentTimeRef and onPlayback would get fed the wrong video's playback data.
+      if (e.source !== iframeRef.current?.contentWindow) return;
       try {
         const data = typeof e.data === "string" ? JSON.parse(e.data) : e.data;
         if (data?.event === "infoDelivery" && typeof data?.info?.currentTime === "number") {
           currentTimeRef.current = data.info.currentTime;
+          const duration = typeof data.info.duration === "number" ? data.info.duration : null;
+          onPlayback?.(data.info.currentTime, duration);
         }
       } catch {
         // ignore malformed messages
@@ -259,7 +267,7 @@ export function VideoCard({ project, muted, onToggleMute, isNext = false, isFirs
     };
     window.addEventListener("message", handleMessage);
     return () => window.removeEventListener("message", handleMessage);
-  }, [videoLoaded]);
+  }, [videoLoaded, onPlayback]);
 
   // Sync mute state via postMessage. Reload-with-mute=0 case is handled in handleUnmute below.
   useEffect(() => {

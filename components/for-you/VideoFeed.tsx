@@ -4,10 +4,25 @@ import { useState, useRef, useCallback, useEffect } from "react";
 import { Project } from "@/lib/mock-data";
 import { VideoCard } from "./VideoCard";
 import { buildPlaylist } from "@/lib/playlist";
+import { getSessionId, getPolicy, sendImpression, type FeedPolicy } from "@/lib/telemetry";
 
 interface VideoFeedProps {
   projects: Project[];
   initialPlaylist: Project[];
+}
+
+interface ActiveImpression {
+  project: Project;
+  position: number;
+  policy: FeedPolicy;
+  sessionId: string;
+  startedAt: number;
+  watchS: number;
+  lastT: number;
+  durationS: number | null;
+  loops: number;
+  unmuted: boolean;
+  clickedLink: boolean;
 }
 
 export function VideoFeed({ projects, initialPlaylist }: VideoFeedProps) {
@@ -25,12 +40,83 @@ export function VideoFeed({ projects, initialPlaylist }: VideoFeedProps) {
   const syncedRef = useRef(false);
   const count = playlist.length;
 
+  // Impression telemetry: session/policy assigned once per tab, active impression tracked in a
+  // ref (no re-renders needed) and beaconed to /api/impression whenever it ends. The "bandit"
+  // policy doesn't change the feed order yet, only logs which bucket a session fell into.
+  const mutedRef = useRef(muted);
+  const sessionIdRef = useRef("");
+  const policyRef = useRef<FeedPolicy>("fixed");
+  const impRef = useRef<ActiveImpression | null>(null);
+
   const handleToggleMute = useCallback(() => setMuted((m) => !m), []);
+
+  useEffect(() => {
+    mutedRef.current = muted;
+    if (!muted && impRef.current) impRef.current.unmuted = true;
+  }, [muted]);
+
+  const flushImpression = useCallback((exit: "next" | "prev" | "hidden") => {
+    const imp = impRef.current;
+    impRef.current = null;
+    if (!imp || !imp.sessionId) return;
+    const dwellMs = Date.now() - imp.startedAt;
+    const completed = imp.loops > 0 || (imp.durationS != null && imp.durationS > 0 && imp.watchS >= 0.9 * imp.durationS);
+    const skipped = dwellMs < 3000;
+    sendImpression({
+      sessionId: imp.sessionId,
+      policy: imp.policy,
+      projectId: imp.project.id,
+      position: imp.position,
+      isHobby: imp.project.is_hobby,
+      dwellMs,
+      watchS: imp.watchS,
+      durationS: imp.durationS,
+      loops: imp.loops,
+      completed,
+      skipped,
+      unmuted: imp.unmuted,
+      clickedLink: imp.clickedLink,
+      exit,
+    });
+  }, []);
+
+  const startImpression = useCallback((position: number, project: Project | undefined) => {
+    if (!project || !sessionIdRef.current) return;
+    impRef.current = {
+      project,
+      position,
+      policy: policyRef.current,
+      sessionId: sessionIdRef.current,
+      startedAt: Date.now(),
+      watchS: 0,
+      lastT: 0,
+      durationS: null,
+      loops: 0,
+      unmuted: !mutedRef.current,
+      clickedLink: false,
+    };
+  }, []);
+
+  // Fed to the active card's onPlayback: accumulates watch time from consecutive
+  // infoDelivery ticks and detects loop-backs (the embed runs with loop=1).
+  const handlePlayback = useCallback((t: number, duration: number | null) => {
+    const imp = impRef.current;
+    if (!imp) return;
+    if (duration != null && duration > 0) imp.durationS = duration;
+    if (imp.lastT > 0 && t > imp.lastT && t - imp.lastT < 2) {
+      imp.watchS += t - imp.lastT;
+    }
+    if (imp.durationS && imp.lastT > imp.durationS - 1.5 && t < 1.5) {
+      imp.loops += 1;
+    }
+    imp.lastT = t;
+  }, []);
 
   const go = useCallback(
     (next: number) => {
       if (lockRef.current) return;
       if (next >= count) {
+        flushImpression("next");
         setPlaylist((prev) => {
           const newBatch = buildPlaylist(projects);
           const lastVideo = prev[prev.length - 1];
@@ -47,13 +133,52 @@ export function VideoFeed({ projects, initialPlaylist }: VideoFeedProps) {
       }
       const clamped = Math.max(0, Math.min(count - 1, next));
       if (clamped === indexRef.current) return;
+      flushImpression(clamped > indexRef.current ? "next" : "prev");
       indexRef.current = clamped;
       setIndex(clamped);
       lockRef.current = true;
       setTimeout(() => { lockRef.current = false; }, 420);
     },
-    [count, projects]
+    [count, projects, flushImpression]
   );
+
+  // Assign session id + A/B policy once, client-side only (sessionStorage/crypto unavailable during SSR).
+  useEffect(() => {
+    sessionIdRef.current = getSessionId();
+    policyRef.current = getPolicy();
+  }, []);
+
+  // Start a fresh impression whenever the active slot's video changes (covers swipes, the
+  // initial mount, and the batch-append path, since playlist/index have already settled here).
+  useEffect(() => {
+    startImpression(index, playlist[index]);
+  }, [index, playlist, startImpression]);
+
+  // Flush the in-progress impression on tab switch / navigation away, and start a new one
+  // covering the same video when the tab comes back into view.
+  useEffect(() => {
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") {
+        flushImpression("hidden");
+      } else {
+        startImpression(indexRef.current, playlist[indexRef.current]);
+      }
+    };
+    const onPageHide = () => flushImpression("hidden");
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("pagehide", onPageHide);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("pagehide", onPageHide);
+    };
+  }, [playlist, flushImpression, startImpression]);
+
+  // Marks the active impression as having driven an outbound click (GitHub/site/blog/YouTube links).
+  const handleContainerClick = useCallback((e: React.MouseEvent) => {
+    if (impRef.current && (e.target as HTMLElement).closest("a")) {
+      impRef.current.clickedLink = true;
+    }
+  }, []);
 
   useEffect(() => {
     if (!syncedRef.current) {
@@ -115,7 +240,7 @@ export function VideoFeed({ projects, initialPlaylist }: VideoFeedProps) {
   }, [go]);
 
   return (
-    <div ref={containerRef} className="h-dvh overflow-hidden">
+    <div ref={containerRef} className="h-dvh overflow-hidden" onClick={handleContainerClick}>
       <div
         className="will-change-transform"
         style={{
@@ -132,6 +257,7 @@ export function VideoFeed({ projects, initialPlaylist }: VideoFeedProps) {
             isFirst={i === 0}
             desktopStackOpen={desktopStackOpen}
             onDesktopToggleStack={handleDesktopToggleStack}
+            onPlayback={i === index ? handlePlayback : undefined}
           />
         ))}
       </div>
