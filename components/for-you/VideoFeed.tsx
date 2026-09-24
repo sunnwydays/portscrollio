@@ -4,11 +4,14 @@ import { useState, useRef, useCallback, useEffect } from "react";
 import { Project } from "@/lib/mock-data";
 import { VideoCard } from "./VideoCard";
 import { buildPlaylist } from "@/lib/playlist";
+import { thompsonOrder, type VideoStats } from "@/lib/bandit";
 import { getSessionId, getPolicy, sendImpression, type FeedPolicy } from "@/lib/telemetry";
 
 interface VideoFeedProps {
   projects: Project[];
   initialPlaylist: Project[];
+  /** Per-video impression/completion counts for the Thompson sampling ranker. */
+  stats: VideoStats;
 }
 
 interface ActiveImpression {
@@ -25,7 +28,7 @@ interface ActiveImpression {
   clickedLink: boolean;
 }
 
-export function VideoFeed({ projects, initialPlaylist }: VideoFeedProps) {
+export function VideoFeed({ projects, initialPlaylist, stats }: VideoFeedProps) {
   const [playlist, setPlaylist] = useState(initialPlaylist);
   const [index, setIndex] = useState(0);
   const [muted, setMuted] = useState(true);
@@ -41,8 +44,7 @@ export function VideoFeed({ projects, initialPlaylist }: VideoFeedProps) {
   const count = playlist.length;
 
   // Impression telemetry: session/policy assigned once per tab, active impression tracked in a
-  // ref (no re-renders needed) and beaconed to /api/impression whenever it ends. The "bandit"
-  // policy doesn't change the feed order yet, only logs which bucket a session fell into.
+  // ref (no re-renders needed) and beaconed to /api/impression whenever it ends.
   const mutedRef = useRef(muted);
   const sessionIdRef = useRef("");
   const policyRef = useRef<FeedPolicy>("fixed");
@@ -118,7 +120,7 @@ export function VideoFeed({ projects, initialPlaylist }: VideoFeedProps) {
       if (next >= count) {
         flushImpression("next");
         setPlaylist((prev) => {
-          const newBatch = buildPlaylist(projects);
+          const newBatch = policyRef.current === "bandit" ? thompsonOrder(projects, stats) : buildPlaylist(projects);
           const lastVideo = prev[prev.length - 1];
           if (newBatch.length >= 2 && lastVideo && newBatch[0].id === lastVideo.id) {
             [newBatch[0], newBatch[1]] = [newBatch[1], newBatch[0]];
@@ -139,13 +141,24 @@ export function VideoFeed({ projects, initialPlaylist }: VideoFeedProps) {
       lockRef.current = true;
       setTimeout(() => { lockRef.current = false; }, 420);
     },
-    [count, projects, flushImpression]
+    [count, projects, stats, flushImpression]
   );
 
-  // Assign session id + A/B policy once, client-side only (sessionStorage/crypto unavailable during SSR).
+  // Assign session id + A/B policy once, client-side only (sessionStorage/crypto unavailable
+  // during SSR). The server always renders the "fixed" buildPlaylist order (see FeedPage); a
+  // "bandit" session reorders everything after the first slot right after mount, keeping the
+  // leadSlug pin (used by /watch/[slug]) and hydration both intact.
   useEffect(() => {
     sessionIdRef.current = getSessionId();
     policyRef.current = getPolicy();
+    if (policyRef.current === "bandit") {
+      setPlaylist((prev) => {
+        if (prev.length <= 1) return prev;
+        const [head, ...rest] = prev;
+        return [head, ...thompsonOrder(rest, stats)];
+      });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // Start a fresh impression whenever the active slot's video changes (covers swipes, the
